@@ -21,8 +21,10 @@ demo/*.gif
 .agents/
 hatch_runs/
 .git_backup_invalid_*/
+.upload_manifest.json
 
 # Temporary diagram/test exports
 clock_tree.drawio.xml
 test.drawio
+*.pdf
 未命名绘图.drawio.svg

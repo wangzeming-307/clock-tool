@@ -7,7 +7,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
-from clock_tool.core.design import ClockDesign, build_design, clock_row_to_dict
+from clock_tool.core.design import ClockDesign, build_design, clock_row_from_dict, clock_row_to_dict
 from clock_tool.core.frequency import compute_clock_frequencies, format_frequency_line
 from clock_tool.core.graph_builder import REQUIRED_HEADERS, build_graph
 from clock_tool.io.drawio_reader import read_drawio_project
@@ -81,6 +81,8 @@ class ClockToolWindow(tk.Tk):
             ("Open", self.open_file),
             ("Save", self.save_project),
             ("Import", self.import_table),
+            ("Add Row", self.add_clock_row),
+            ("Delete Row", self.delete_clock_row),
             ("Export Table", self.export_table),
             ("Export PDF", self.export_pdf),
             ("Auto Layout", self.auto_layout),
@@ -106,6 +108,8 @@ class ClockToolWindow(tk.Tk):
         self.table.bind("<ButtonRelease-1>", self.on_table_click)
         self.table.bind("<Double-1>", self.edit_table_cell)
         self.table.bind("<<TreeviewSelect>>", self.on_table_select)
+        self.table.bind("<Insert>", lambda _event: self.add_clock_row())
+        self.table.bind("<Delete>", lambda _event: self.delete_clock_row())
 
         diagram_frame = ttk.Frame(body)
         self.canvas = tk.Canvas(diagram_frame, bg="white", highlightthickness=0)
@@ -291,6 +295,84 @@ class ClockToolWindow(tk.Tk):
             self.issues.insert(tk.END, f"Error: {duplicate_modules} duplicate module ids.\n")
         if not missing_master and not duplicate_modules:
             self.issues.insert(tk.END, "Info: no blocking issues found.\n")
+
+    def row_dicts(self) -> list[dict[str, str]]:
+        return [clock_row_to_dict(row) for row in self.design.clocks]
+
+    def replace_clock_rows(self, rows: list[dict[str, str]]) -> None:
+        settings = dict(self.design.settings)
+        if rows:
+            self.design = build_design([clock_row_from_dict(row) for row in rows], self.design.top_module)
+        else:
+            self.design = ClockDesign(top_module=self.design.top_module)
+        self.design.settings = settings
+
+    def next_clock_name(self) -> str:
+        existing = {row.clk_name for row in self.design.clocks}
+        index = 1
+        while f"clk_new_{index}" in existing:
+            index += 1
+        return f"clk_new_{index}"
+
+    def selected_table_index(self) -> int | None:
+        selection = self.table.selection()
+        if not selection:
+            return None
+        try:
+            return int(selection[0])
+        except ValueError:
+            return None
+
+    def add_clock_row(self) -> None:
+        rows = self.row_dicts()
+        new_name = self.next_clock_name()
+        new_row = {header: "" for header in TABLE_HEADERS}
+        new_row.update(
+            {
+                "clk_name": new_name,
+                "clock_source": new_name,
+                "attribute": "generated",
+                "occ": "N",
+            }
+        )
+        selected_index = self.selected_table_index()
+        insert_at = len(rows) if selected_index is None else selected_index + 1
+        rows.insert(insert_at, new_row)
+        try:
+            self.replace_clock_rows(rows)
+        except (Exception, SystemExit) as exc:
+            messagebox.showerror("Add row failed", str(exc))
+            return
+        self.refresh_all()
+        row_id = str(insert_at)
+        self.table.selection_set(row_id)
+        self.table.focus(row_id)
+        self.table.see(row_id)
+        self._set_status(f"Added clock row {new_name}")
+
+    def delete_clock_row(self) -> None:
+        selected_index = self.selected_table_index()
+        if selected_index is None:
+            messagebox.showinfo("Delete row", "Select a clock row first.")
+            return
+        rows = self.row_dicts()
+        if not (0 <= selected_index < len(rows)):
+            return
+        removed_name = rows[selected_index].get("clk_name", "")
+        del rows[selected_index]
+        try:
+            self.replace_clock_rows(rows)
+        except (Exception, SystemExit) as exc:
+            messagebox.showerror("Delete row failed", str(exc))
+            return
+        self.refresh_all()
+        if rows:
+            next_index = min(selected_index, len(rows) - 1)
+            row_id = str(next_index)
+            self.table.selection_set(row_id)
+            self.table.focus(row_id)
+            self.table.see(row_id)
+        self._set_status(f"Deleted clock row {removed_name or selected_index}")
 
     def refresh_all(self) -> None:
         self.refresh_table()
@@ -524,18 +606,20 @@ class ClockToolWindow(tk.Tk):
         editor.bind("<FocusOut>", commit)
 
     def update_clock_field(self, row_index: int, field: str, value: str) -> None:
-        rows = [clock_row_to_dict(row) for row in self.design.clocks]
+        rows = self.row_dicts()
         if not (0 <= row_index < len(rows)):
             return
         rows[row_index][field] = value
         try:
-            from clock_tool.core.design import clock_row_from_dict
-
-            self.design = build_design([clock_row_from_dict(row) for row in rows], self.design.top_module)
-        except Exception as exc:
+            self.replace_clock_rows(rows)
+        except (Exception, SystemExit) as exc:
             messagebox.showerror("Edit failed", str(exc))
             return
         self.refresh_all()
+        row_id = str(row_index)
+        if self.table.exists(row_id):
+            self.table.selection_set(row_id)
+            self.table.focus(row_id)
 
     def on_table_select(self, _event: tk.Event) -> None:
         selection = self.table.selection()

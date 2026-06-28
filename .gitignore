@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Build and packaging outputs
+build/
+dist/
+out/
+out_straight/
+ClockTool_release.zip
+*.spec
+
+# Generated demo artifacts
+demo/frames/
+demo/*.mp4
+demo/*.gif
+
+# Local agent/work files
+.agents/
+hatch_runs/
+.git_backup_invalid_*/
+
+# Temporary diagram/test exports
+clock_tree.drawio.xml
+test.drawio
+未命名绘图.drawio.svg

@@ -1,0 +1,36 @@
+clk_name,nod_period,od_period,wave,clock_source,master_source,master_clock,attribute,occ
+clk_pll_in,1600,1600,,clk_pll,,,input,N
+OCC_CLK_216,216,216,,OCC_CLK,,,input,N
+DFT_CLK_432,40,40,,DFT_CLK,,,input,N
+pll_clk0_3200,3200,3200,,PhyTop/ClkReset/pll0/PLL0_CLK_OUT,clk_pll,clk_pll_in,PLL,N
+phy_x2_clk,,,-div 1 -comb,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,PhyTop/ClkReset/PLL0_CLK_OUT,pll_clk0_3200,internal,N
+dfi_clk,,,-div 4,PhyTop/ClkReset/ClkSwitchDfi/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_clk,internal,Y
+phy_clk,,,-div 2,PhyTop/PhyDivByp/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_clk,internal,Y
+nib0_dfi_clk,,,-div 4,PhyTop/PhyDivByp_1/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_clk,internal,Y
+nib1_dfi_clk,,,-div 4,PhyTop/PhyDivByp_2/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_clk,internal,Y
+nib2_dfi_clk,,,-div 4,PhyTop/PhyDivByp_3/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_clk,internal,Y
+nib3_dfi_clk,,,-div 4,PhyTop/PhyDivByp_4/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_clk,internal,Y
+pll_clk0_1600,1600,1600,,PhyTop/ClkReset/pll0/PLL0_CLK_OUT,clk_pll,clk_pll_in,PLL,N
+phy_x2_lclk,,,-div 1 -comb,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,PhyTop/ClkReset/PLL0_CLK_OUT,pll_clk0_1600,internal,N
+dfi_lclk,,,-div 2,PhyTop/ClkReset/ClkSwitchDfi/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_lclk,internal,Y
+phy_lclk,,,-div 2,PhyTop/PhyDivByp/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_lclk,internal,Y
+nib0_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_1/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_lclk,internal,Y
+nib1_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_2/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_lclk,internal,Y
+nib2_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_3/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_lclk,internal,Y
+nib3_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_4/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,phy_x2_lclk,internal,Y
+pll_clk1_3200,3200,3200,,PhyTop/ClkReset/pll1/PLL1_CLK_OUT,clk_pll,clk_pll_in,PLL,N
+pll1_phy_x2_clk,,,-div 1 -comb,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,PhyTop/ClkReset/PLL0_CLK_OUT,pll_clk1_3200,internal,N
+pll1_dfi_clk,,,-div 4,PhyTop/ClkReset/ClkSwitchDfi/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_clk,internal,Y
+pll1_phy_clk,,,-div 2,PhyTop/PhyDivByp/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_clk,internal,Y
+pll1_nib0_dfi_clk,,,-div 4,PhyTop/PhyDivByp_1/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_clk,internal,Y
+pll1_nib1_dfi_clk,,,-div 4,PhyTop/PhyDivByp_2/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_clk,internal,Y
+pll1_nib2_dfi_clk,,,-div 4,PhyTop/PhyDivByp_3/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_clk,internal,Y
+pll1_nib3_dfi_clk,,,-div 4,PhyTop/PhyDivByp_4/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_clk,internal,Y
+pll_clk1_1600,1600,1600,,PhyTop/ClkReset/pll1/PLL1_CLK_OUT,clk_pll,clk_pll_in,PLL,N
+pll1_phy_x2_lclk,,,-div 1 -comb,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,PhyTop/ClkReset/PLL0_CLK_OUT,pll_clk1_1600,internal,N
+pll1_dfi_lclk,,,-div 2,PhyTop/ClkReset/ClkSwitchDfi/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_lclk,internal,Y
+pll1_phy_lclk,,,-div 2,PhyTop/PhyDivByp/ClkDiv/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_lclk,internal,Y
+pll1_nib0_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_1/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_lclk,internal,Y
+pll1_nib1_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_2/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_lclk,internal,Y
+pll1_nib2_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_3/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_lclk,internal,Y
+pll1_nib3_dfi_lclk,,,-div 2,PhyTop/PhyDivByp_4/ClkDivByp/ClkT/Q,PhyTop/ClkReset/ClkSwitch/U_OR/OUT,pll1_phy_x2_lclk,internal,Y

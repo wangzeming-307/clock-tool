@@ -95,7 +95,9 @@ class PhaseThreeDrawioMetadataTests(unittest.TestCase):
             self.assertEqual(design.top_module, "PhyTop")
             self.assertEqual(len(design.clocks), 35)
             self.assertEqual(len(design.modules), 75)
-            self.assertEqual(len(design.pins), 111)
+            # ClkSwitch/U_OR is fed by both pll0 and pll1, so its input splits
+            # into two distinct connection points (IN0/IN1) -> one extra pin.
+            self.assertEqual(len(design.pins), 112)
             self.assertEqual(len(design.nets), 52)
 
     def test_drawio_to_table_round_trips_clock_rows(self) -> None:

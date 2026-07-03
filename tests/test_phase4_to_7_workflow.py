@@ -215,14 +215,183 @@ class PhaseFourToSevenWorkflowTests(unittest.TestCase):
 
     def test_layout_edges_use_orthogonal_fanout_routes(self) -> None:
         design = build_design(read_rows(SAMPLE), "PhyTop")
-        fanout_edges = [
-            design.layout["edges"][net.id]["points"]
+        source = "pin.PhyTop.ClkReset.sig_PhyTop_ClkReset_div_1_PhyTop_ClkReset_ClkSwitch_U_OR_OUT_OUT.OUT"
+        fanout = {
+            net.target: design.layout["edges"][net.id]["points"]
             for net in design.nets
-            if net.source == "pin.PhyTop.ClkReset.sig_PhyTop_ClkReset_div_1_PhyTop_ClkReset_ClkSwitch_U_OR_OUT_OUT.OUT"
-        ]
-        self.assertGreater(len(fanout_edges), 1)
-        self.assertTrue(all(len(points) == 4 for points in fanout_edges))
-        self.assertEqual(1, len({points[1][0] for points in fanout_edges}))
+            if net.source == source
+        }
+        self.assertGreater(len(fanout), 1)
+        self.assertTrue(all(len(points) == 4 for points in fanout.values()))
+
+        # The whole fan-out forks at one shared trunk (a single bus)...
+        routes = list(fanout.values())
+        trunks = {points[1][0] for points in routes}
+        self.assertEqual(1, len(trunks))
+        trunk_x = next(iter(trunks))
+        # ...placed next to the source output, not next to the far-spread
+        # targets: the trunk hugs the source x and stays left of every target.
+        source_x = routes[0][0][0]
+        self.assertLess(trunk_x - source_x, 60)
+        self.assertTrue(all(trunk_x < points[3][0] for points in routes))
+
+    def test_layout_keeps_edges_with_sanitized_pin_chars(self) -> None:
+        # Pin paths containing characters that pin_id() sanitizes (e.g. "*" in
+        # ClkT*) must still resolve back to layout pins; a naive string round
+        # trip drops every such edge, leaving the fan-out unconnected.
+        table = "\n".join(
+            [
+                "clk_name,nod_period,od_period,wave,clock_source,master_source,master_clock,attribute,occ",
+                "ref_in,1250,1250,,CLK_IN,,,input,",
+                "pll_clk,3000,3000,,Top/Pll/PLL_CLK_OUT,CLK_IN,ref_in,PLL,",
+                "x2_clk,,,-div 1 -comb,Top/ClkSwitch/U_OR/Z,Top/Pll/PLL_CLK_OUT,pll_clk,internal,",
+                "a_clk,,,-div 4,Top/ClkDivA/ClkT*/Q,Top/ClkSwitch/U_OR/Z,x2_clk,internal,",
+                "b_clk,,,-div 2,Top/ClkDivB/ClkT*/Q,Top/ClkSwitch/U_OR/Z,x2_clk,internal,",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "star.csv"
+            csv_path.write_text(table + "\n", encoding="utf-8")
+            design = build_design(read_rows(csv_path), "Top")
+        edges = design.layout["edges"]
+        clock_nets = [net for net in design.nets if net.kind == "clock_net"]
+        self.assertTrue(clock_nets)
+        # Every clock net (including the two into ClkT* dividers) is laid out.
+        self.assertTrue(all(net.id in edges for net in clock_nets))
+
+    def test_sta_table_export_drops_attribute_occ_and_adds_define_column(self) -> None:
+        import csv as _csv
+        from clock_tool.io.table_writer import write_table
+
+        design = build_design(read_rows(SAMPLE), "PhyTop")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sta_path = Path(temp_dir) / "sta.csv"
+            write_table(sta_path, design, sta=True)
+            rows = list(_csv.reader(sta_path.open(encoding="utf-8")))
+
+        header = rows[0]
+        self.assertEqual(header[0], "define_clk_field")
+        self.assertEqual(header[-1], "USER_GROUP")
+        self.assertNotIn("attribute", header)
+        self.assertNotIn("occ", header)
+        self.assertEqual(
+            header[1:-1],
+            ["clk_name", "nod_period", "od_period", "wave", "clock_source", "master_source", "master_clock"],
+        )
+        # The leading define column and trailing USER_GROUP column are blank.
+        self.assertTrue(all(row[0] == "" for row in rows[1:]))
+        self.assertTrue(all(row[-1] == "" for row in rows[1:]))
+        self.assertTrue(all(len(row) == len(header) for row in rows[1:]))
+
+        # PLL rows have their master_clock / master_source cleared.
+        master_clock_idx = header.index("master_clock")
+        master_source_idx = header.index("master_source")
+        clk_name_idx = header.index("clk_name")
+        pll_names = {row.clk_name for row in design.clocks if row.attribute.lower() == "pll"}
+        self.assertTrue(pll_names)
+        for data_row in rows[1:]:
+            if data_row[clk_name_idx] in pll_names:
+                self.assertEqual(data_row[master_clock_idx], "")
+                self.assertEqual(data_row[master_source_idx], "")
+
+    def test_sta_export_collapses_mux_chains(self) -> None:
+        import csv as _csv
+        from clock_tool.io.table_writer import write_table
+
+        table = "\n".join(
+            [
+                "define_clk_field,clk_name,nod_period,od_period,wave,clock_source,master_source,master_clock,attribute,occ,node_type",
+                ",ref,1000,1000,,CLK_IN,,,input,,",
+                ",src_clk,,,,Top/Src/OUT,CLK_IN,ref,internal,,mux_start",
+                ",muxA_out,,,,Top/MuxA/U_OR/Z,Top/Src/OUT,src_clk,internal,,mux",
+                ",div_clk,,,-div 2,Top/Div/ClkT*/Q,Top/MuxA/U_OR/Z,muxA_out,internal,,mux_internal",
+                ",muxB_out,,,,Top/MuxB/U_OR/Z,Top/Div/ClkT*/Q,div_clk,internal,,mux",
+                ",final_clk,,,,Top/Out/Z,Top/MuxB/U_OR/Z,muxB_out,internal,,mux_end",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "mux.csv"
+            csv_path.write_text(table + "\n", encoding="utf-8")
+            design = build_design(read_rows(csv_path), "Top")
+            # The diagram ignores node_type: mux modules are still built.
+            self.assertIn("Top/MuxA/U_OR", {module.path for module in design.modules})
+
+            sta_path = Path(temp_dir) / "mux_sta.csv"
+            write_table(sta_path, design, sta=True)
+            rows = list(_csv.DictReader(sta_path.open(encoding="utf-8")))
+
+        self.assertNotIn("node_type", rows[0].keys())
+        names = [row["clk_name"] for row in rows]
+        # mux clocks are dropped; the rest remain.
+        self.assertEqual(names, ["ref", "src_clk", "div_clk", "final_clk"])
+        by_name = {row["clk_name"]: row for row in rows}
+        # div_clk traces past muxA_out to the mux_start.
+        self.assertEqual(by_name["div_clk"]["master_clock"], "src_clk")
+        self.assertEqual(by_name["div_clk"]["master_source"], "Top/Src/OUT")
+        # final_clk (mux_end) traces past muxB_out and stops at the mux_internal.
+        self.assertEqual(by_name["final_clk"]["master_clock"], "div_clk")
+        self.assertEqual(by_name["final_clk"]["master_source"], "Top/Div/ClkT*/Q")
+
+    def test_mux_modules_use_trapezoid_and_distinct_kind(self) -> None:
+        table = "\n".join(
+            [
+                "clk_name,nod_period,od_period,wave,clock_source,master_source,master_clock,attribute,occ,node_type",
+                "ref,1000,1000,,CLK_IN,,,input,,",
+                "src_clk,,,,Top/Src/OUT,CLK_IN,ref,internal,,mux_start",
+                "mux_out,,,,Top/CKMUX/U_OR/Z,Top/Src/OUT,src_clk,internal,,mux",
+                "final_clk,,,,Top/FinalBlk/Buf/OUT,Top/CKMUX/U_OR/Z,mux_out,internal,,mux_end",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "mux.csv"
+            csv_path.write_text(table + "\n", encoding="utf-8")
+            design = build_design(read_rows(csv_path), "Top")
+            kinds = {module.path: module.kind for module in design.modules}
+            # The mux module is CKMUX (the mux row's source, and also the
+            # mux_end's master_source).
+            self.assertEqual(kinds.get("Top/CKMUX/U_OR"), "mux")
+            # mux_end's own clock_source is the endpoint, not a mux.
+            self.assertNotEqual(kinds.get("Top/FinalBlk/Buf"), "mux")
+            self.assertNotEqual(kinds.get("Top/Src"), "mux")
+
+            drawio = Path(temp_dir) / "mux.drawio"
+            write_drawio(drawio, design.clocks, design.top_module)
+            root = ET.parse(drawio).getroot()
+            trapezoids = [
+                cell
+                for cell in root.findall(".//mxCell")
+                if cell.attrib.get("clock_kind") == "module"
+                and "shape=trapezoid" in cell.attrib.get("style", "")
+            ]
+            self.assertEqual(
+                {cell.attrib.get("clock_path") for cell in trapezoids},
+                {"Top/CKMUX/U_OR"},
+            )
+
+    def test_comment_rows_excluded_from_diagram_but_kept_in_clocks(self) -> None:
+        table = "\n".join(
+            [
+                "define_clk_field,clk_name,nod_period,od_period,wave,clock_source,master_source,master_clock,attribute,occ",
+                ",ref_in,1250,1250,,CLK_IN,,,input,",
+                ",pll_clk,3000,3000,,Top/Pll/PLL_CLK_OUT,CLK_IN,ref_in,PLL,",
+                ",a_clk,,,-div 4,Top/ClkDivA/ClkT*/Q,Top/Pll/PLL_CLK_OUT,pll_clk,internal,",
+                "skip this,b_clk,,,-div 2,Top/ClkDivB/ClkT*/Q,Top/Pll/PLL_CLK_OUT,pll_clk,internal,",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "comment.csv"
+            csv_path.write_text(table + "\n", encoding="utf-8")
+            rows = read_rows(csv_path)
+            design = build_design(rows, "Top")
+
+        # The comment row is read, kept in design.clocks, and flagged.
+        self.assertEqual(len(design.clocks), 4)
+        self.assertTrue(any(row.is_comment and row.clk_name == "b_clk" for row in design.clocks))
+        # ...but contributes no module/net to the diagram.
+        module_paths = {module.path for module in design.modules}
+        self.assertNotIn("Top/ClkDivB/ClkT*", module_paths)
+        self.assertIn("Top/ClkDivA/ClkT*", module_paths)
+        self.assertFalse(any("b_clk" in net.clock_names for net in design.nets))
 
     def test_drawio_export_preserves_edited_edge_points(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -281,7 +450,9 @@ class PhaseFourToSevenWorkflowTests(unittest.TestCase):
                 for cell in modules
                 if "/sig_" in cell.attrib.get("clock_path", "")
             }
-            self.assertEqual({"div"}, div_values)
+            # Divider modules show the division coefficient ("div N") rather than
+            # their raw internal name, and never the source-path suffix.
+            self.assertEqual({"div 1", "div 2", "div 4"}, div_values)
             self.assertEqual({"occ"}, occ_values)
             self.assertIn("dfi_clk<br>pll1_dfi_clk", signal_values)
             self.assertNotIn("sig_dfi_clk", signal_values)

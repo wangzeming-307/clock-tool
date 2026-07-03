@@ -11,10 +11,15 @@ from .graph_builder import (
     add_hier_parts,
     add_hier_point,
     all_hier_nodes,
+    assign_input_pins,
     build_graph,
     build_physical_edges,
+    row_input_point,
     div_module_path,
     effective_output_key,
+    FANOUT_BUS_OFFSET,
+    mark_mux_nodes,
+    row_mux_module,
     inferred_input_point,
     layout_by_dependency,
     normalize_occ,
@@ -132,6 +137,8 @@ def clock_row_to_dict(row: ClockRow) -> dict[str, str]:
         "master_clock": row.master_clock,
         "attribute": row.attribute,
         "occ": row.occ,
+        "define_clk_field": row.define_clk_field,
+        "node_type": row.node_type,
     }
 
 
@@ -146,6 +153,8 @@ def clock_row_from_dict(payload: dict[str, Any]) -> ClockRow:
         master_clock=str(payload.get("master_clock", "")),
         attribute=str(payload.get("attribute", "")),
         occ=normalize_occ(payload.get("occ")),
+        define_clk_field=str(payload.get("define_clk_field", "")),
+        node_type=str(payload.get("node_type", "")),
     )
 
 
@@ -183,13 +192,15 @@ def module_kind(path: tuple[str, ...], rows: Iterable[ClockRow], top_module: str
     if name.startswith("sig_"):
         return "signal_node"
     for row in rows:
+        source_module, _ = split_point_path(row.clock_source)
+        if tuple(path) == row_mux_module(row):
+            return "mux"
         if tuple(path) == div_module_path(row):
             return "divider"
         if tuple(path) == occ_module_path(row):
             return "occ"
         if tuple(path) == signal_module_path(row):
             return "signal_node"
-        source_module, _ = split_point_path(row.clock_source)
         if tuple(path) == source_module and row.attribute.lower() == "pll":
             return "pll"
     return "container" if len(path) < 3 else "leaf"
@@ -245,8 +256,12 @@ def route_points(
 def build_design(rows: list[ClockRow], top_module: str | None = None) -> ClockDesign:
     if not rows:
         raise SystemExit("No clock rows found.")
-    top = top_module or auto_top_module(rows)
-    by_name, _ = build_graph(rows)
+    # Comment rows (non-empty define_clk_field) are kept in design.clocks for
+    # display and export, but excluded from every structural computation below.
+    active = [row for row in rows if not row.is_comment]
+    top = top_module or auto_top_module(active)
+    by_name, _ = build_graph(active)
+    input_assignments = assign_input_pins(active, by_name)
 
     module_paths: set[tuple[str, ...]] = set()
     pin_defs: dict[str, Pin] = {}
@@ -259,12 +274,12 @@ def build_design(rows: list[ClockRow], top_module: str | None = None) -> ClockDe
             key = "/".join(modules + (pin,))
             pin_defs[key] = Pin(pin_id(key), module_id(modules), pin, direction)
 
-    for row in rows:
+    for row in active:
         add_point(row.clock_source, "output")
         if row.master_source:
             if row.master_clock not in by_name:
                 add_point(row.master_source, "output")
-            add_point(inferred_input_point(row.clock_source), "input")
+            add_point(row_input_point(row, by_name, input_assignments), "input")
         if row.has_div:
             for point in ("/".join(div_module_path(row) + ("IN",)), "/".join(div_module_path(row) + ("OUT",))):
                 add_point(point, "input" if point.endswith("/IN") else "output")
@@ -274,21 +289,21 @@ def build_design(rows: list[ClockRow], top_module: str | None = None) -> ClockDe
         for point in ("/".join(signal_module_path(row) + ("IN",)), "/".join(signal_module_path(row) + ("OUT",))):
             add_point(point, "input" if point.endswith("/IN") else "output")
 
-    signal_labels = signal_module_labels(rows)
-    pll_labels = pll_module_labels(rows)
+    signal_labels = signal_module_labels(active)
+    pll_labels = pll_module_labels(active)
     modules = [
         Module(
             id=module_id(path),
             name=path[-1],
             path="/".join(path),
             parent=module_id(path[:-1]) if len(path) > 1 else "",
-            kind=module_kind(path, rows, top),
+            kind=module_kind(path, active, top),
             label=signal_labels.get(path, pll_labels.get(path, "")),
         )
         for path in sorted(module_paths)
     ]
 
-    physical_edges = build_physical_edges(rows, by_name)
+    physical_edges = build_physical_edges(active, by_name)
     nets = [
         Net(
             id=stable_id("net", f"{edge.start}_to_{edge.end}_{index}"),
@@ -301,8 +316,8 @@ def build_design(rows: list[ClockRow], top_module: str | None = None) -> ClockDe
         for index, edge in enumerate(physical_edges)
     ]
 
-    signal_nodes = build_signal_nodes(rows, nets)
-    layout = build_layout(rows, nets)
+    signal_nodes = build_signal_nodes(active, nets)
+    layout = build_layout(active, nets)
 
     return ClockDesign(
         top_module=top,
@@ -338,6 +353,8 @@ def build_signal_nodes(rows: list[ClockRow], nets: list[Net]) -> list[SignalNode
 
 def build_layout(rows: list[ClockRow], nets: list[Net]) -> dict[str, Any]:
     root = HierNode("__root__", ())
+    by_name = {row.clk_name: row for row in rows}
+    input_assignments = assign_input_pins(rows, by_name)
     for row in rows:
         is_pll = row.attribute.lower() == "pll"
         add_hier_point(
@@ -356,10 +373,11 @@ def build_layout(rows: list[ClockRow], nets: list[Net]) -> dict[str, Any]:
         add_hier_parts(root, signal_module_path(row), "IN", is_signal=True, signal_name=row.clk_name, side="input")
         add_hier_parts(root, signal_module_path(row), "OUT", is_signal=True, signal_name=row.clk_name, side="output")
         if row.master_source:
-            if row.master_clock not in {clock.clk_name for clock in rows}:
+            if row.master_clock not in by_name:
                 add_hier_point(root, row.master_source, side="output")
-            add_hier_point(root, inferred_input_point(row.clock_source), is_pll=is_pll, side="input")
+            add_hier_point(root, row_input_point(row, by_name, input_assignments), is_pll=is_pll, side="input")
 
+    mark_mux_nodes(root, rows)
     pin_positions = layout_by_dependency(root, rows)
     nodes = {
         module_id(node.path): asdict(LayoutNode(node.x, node.y, node.width, node.height))
@@ -367,24 +385,31 @@ def build_layout(rows: list[ClockRow], nets: list[Net]) -> dict[str, Any]:
         if node.name != "__root__"
     }
     edges = {}
+    # Resolve nets back to layout pins through a reverse map of pin ids. The
+    # naive "pin." + dot/slash surgery cannot be used because pin_id() sanitizes
+    # characters such as "*" (e.g. ClkT* -> ClkT_), which would silently drop
+    # every edge whose pin path contains them.
+    key_by_pin = {pin_id(key): key for key in pin_positions}
     net_points: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {}
     for net in nets:
-        source_key = net.source.removeprefix("pin.").replace(".", "/")
-        target_key = net.target.removeprefix("pin.").replace(".", "/")
-        start = pin_positions.get(source_key)
-        end = pin_positions.get(target_key)
+        start = pin_positions.get(key_by_pin.get(net.source, ""))
+        end = pin_positions.get(key_by_pin.get(net.target, ""))
         if start and end:
             net_points[net.id] = (start, end)
-    source_trunks: dict[str, float] = {}
-    for source in {net.source for net in nets}:
-        target_xs = [net_points[net.id][1][0] for net in nets if net.source == source and net.id in net_points]
-        starts = [net_points[net.id][0] for net in nets if net.source == source and net.id in net_points]
-        if len(target_xs) > 1 and starts:
-            sx = starts[0][0]
-            source_trunks[source] = max(sx + 48, min(target_xs) - 42)
+    net_trunks: dict[str, float] = {}
+    nets_by_source: dict[str, list[Net]] = {}
+    for net in nets:
+        if net.id in net_points:
+            nets_by_source.setdefault(net.source, []).append(net)
+    for group in nets_by_source.values():
+        if len(group) <= 1:
+            continue
+        trunk = net_points[group[0].id][0][0] + FANOUT_BUS_OFFSET
+        for net in group:
+            net_trunks[net.id] = trunk
     for net in nets:
         if net.id in net_points:
             start, end = net_points[net.id]
-            points = route_points(start, end, source_trunks.get(net.source))
+            points = route_points(start, end, net_trunks.get(net.id))
             edges[net.id] = asdict(LayoutEdge(points=points))
     return {"nodes": nodes, "edges": edges}

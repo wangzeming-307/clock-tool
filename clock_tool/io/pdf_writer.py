@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 from clock_tool.core.design import ClockDesign, Module
+from clock_tool.core.graph_builder import div_label_from_name
 
 
 def write_pdf(path: Path, design: ClockDesign) -> None:
@@ -50,10 +51,19 @@ def write_pdf(path: Path, design: ClockDesign) -> None:
         stroke = "#475569"
         dashed = bool(module and module.kind == "signal_node")
         content.append("q")
-        if dashed:
-            content.append("[6 4] 0 d")
         content.append(f"{pdf_color(fill, fill=True)} {pdf_color(stroke, fill=False)}")
-        content.append(f"{fmt(tx(x))} {fmt(ty(y + h))} {fmt(w)} {fmt(h)} re B")
+        if module and module.kind == "mux":
+            # Isosceles trapezoid: wide input edge left, narrow output right.
+            inset = min(h * 0.28, 26.0)
+            corners = [(x, y), (x + w, y + inset), (x + w, y + h - inset), (x, y + h)]
+            path = f"{fmt(tx(corners[0][0]))} {fmt(ty(corners[0][1]))} m " + " ".join(
+                f"{fmt(tx(cx))} {fmt(ty(cy))} l" for cx, cy in corners[1:]
+            ) + " h B"
+            content.append(path)
+        else:
+            if dashed:
+                content.append("[6 4] 0 d")
+            content.append(f"{fmt(tx(x))} {fmt(ty(y + h))} {fmt(w)} {fmt(h)} re B")
         content.append("Q")
 
         label = module_label(module, node_id)
@@ -157,6 +167,7 @@ def module_fill(design: ClockDesign, node_id: str, module: Module | None) -> str
         "container": "#eef2ff",
         "leaf": "#f8fafc",
         "pll": "#fef3c7",
+        "mux": "#ede9fe",
         "divider": "#fefce8",
         "occ": "#e2e8f0",
         "signal_node": "#f8fafc",
@@ -169,7 +180,7 @@ def module_label(module: Module | None, node_id: str) -> str:
     if module is None:
         return node_id.rsplit(".", 1)[-1]
     if module.kind == "divider":
-        return "div"
+        return div_label_from_name(module.name)
     if module.kind == "occ":
         return "occ"
     if module.kind == "signal_node":

@@ -54,6 +54,8 @@ HIERARCHY_STROKES = [
 ]
 PLL_FILL = "#fef3c7"
 PLL_STROKE = "#b45309"
+MUX_FILL = "#ede9fe"
+MUX_STROKE = "#7c3aed"
 NET_PALETTE = [
     "#2563eb",
     "#dc2626",
@@ -79,6 +81,14 @@ class ClockRow:
     master_clock: str
     attribute: str
     occ: str = "N"
+    define_clk_field: str = ""
+    node_type: str = ""
+
+    @property
+    def is_comment(self) -> bool:
+        """A non-empty define_clk_field marks the row as a comment/annotation
+        that is shown and exported but excluded from diagram generation."""
+        return bool((self.define_clk_field or "").strip())
 
     @property
     def div_label(self) -> str:
@@ -122,8 +132,10 @@ class HierNode:
     is_occ: bool = False
     is_div: bool = False
     is_signal: bool = False
+    is_mux: bool = False
     signal_names: list[str] = field(default_factory=list)
     display_label: str = ""
+    input_pin_ys: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -267,7 +279,9 @@ def rows_from_dicts(dict_rows: Iterable[dict[str, object]]) -> list[ClockRow]:
         raise SystemExit(f"Missing required column(s): {', '.join(sorted(missing))}")
 
     for row in normalized_rows:
-        if not row.get("clk_name"):
+        # Keep rows that have a clock name, or comment rows marked via
+        # define_clk_field even if they have no clk_name.
+        if not row.get("clk_name") and not row.get("define_clk_field"):
             continue
         rows.append(
             ClockRow(
@@ -280,6 +294,8 @@ def rows_from_dicts(dict_rows: Iterable[dict[str, object]]) -> list[ClockRow]:
                 master_clock=row.get("master_clock", ""),
                 attribute=row.get("attribute", ""),
                 occ=normalize_occ(row.get("occ")),
+                define_clk_field=row.get("define_clk_field", ""),
+                node_type=row.get("node_type", ""),
             )
         )
     return rows
@@ -513,6 +529,88 @@ def inferred_input_point(output_path: str) -> str:
     return "/".join(modules + ("IN",))
 
 
+def row_mux_module(row: "ClockRow") -> tuple[str, ...] | None:
+    """Module drawn as a mux for this row, or None.
+
+    A ``mux`` clock is produced at the mux, so its clock_source is the mux.
+    A ``mux_end`` clock is the endpoint downstream of the last mux -- its own
+    clock_source is not a mux; the mux sits at its master_source instead.
+    ``mux_start`` / ``mux_internal`` are not mux modules.
+    """
+    node_type = (row.node_type or "").strip().lower()
+    if node_type == "mux":
+        return split_point_path(row.clock_source)[0]
+    if node_type == "mux_end" and row.master_source:
+        return split_point_path(row.master_source)[0]
+    return None
+
+
+def mux_module_paths(rows: Iterable["ClockRow"]) -> set[tuple[str, ...]]:
+    paths: set[tuple[str, ...]] = set()
+    for row in rows:
+        path = row_mux_module(row)
+        if path is not None:
+            paths.add(path)
+    return paths
+
+
+def mark_mux_nodes(root: HierNode, rows: Iterable["ClockRow"]) -> None:
+    for path in mux_module_paths(rows):
+        node = find_hier_node(root, path)
+        if node is not None:
+            node.is_mux = True
+
+
+def net_start_key(row: "ClockRow", by_name: dict[str, "ClockRow"]) -> str:
+    master_row = by_name.get(row.master_clock)
+    return effective_output_key(master_row) if master_row else point_key(row.master_source)
+
+
+def assign_input_pins(
+    rows: Iterable["ClockRow"], by_name: dict[str, "ClockRow"]
+) -> dict[tuple[str, ...], dict[str, str]]:
+    """Map each destination module's incoming sources to input pin names.
+
+    A module fed by a single source keeps the plain ``IN`` pin. A module fed by
+    several distinct sources gets ``IN0``, ``IN1`` ... one per source, so the
+    nets land on separate connection points spread along the module edge instead
+    of merging into one.
+    """
+    module_sources: dict[tuple[str, ...], list[str]] = {}
+    for row in rows:
+        if not row.master_source:
+            continue
+        dest, _ = split_point_path(row.clock_source)
+        start_key = net_start_key(row, by_name)
+        sources = module_sources.setdefault(dest, [])
+        if start_key not in sources:
+            sources.append(start_key)
+    assignments: dict[tuple[str, ...], dict[str, str]] = {}
+    for dest, sources in module_sources.items():
+        ordered = sorted(sources)
+        if len(ordered) == 1:
+            assignments[dest] = {ordered[0]: "IN"}
+        else:
+            assignments[dest] = {key: f"IN{index}" for index, key in enumerate(ordered)}
+    return assignments
+
+
+def row_input_point(
+    row: "ClockRow",
+    by_name: dict[str, "ClockRow"],
+    assignments: dict[tuple[str, ...], dict[str, str]],
+) -> str:
+    dest, _ = split_point_path(row.clock_source)
+    pin = assignments.get(dest, {}).get(net_start_key(row, by_name), "IN")
+    return "/".join(dest + (pin,))
+
+
+def input_pin_order(pin: str) -> int:
+    if pin.startswith("IN") and pin[2:].isdigit():
+        return int(pin[2:])
+    return 0
+
+
 def output_like_pin(pin: str) -> bool:
     return pin.upper() in {"OUT", "Q", "Y", "Z", "CLKOUT", "CLK_OUT"} or pin.upper().endswith("_OUT")
 
@@ -575,13 +673,23 @@ def estimate_text_width(text: str, char_px: int = 7) -> int:
     return max(42, len(text) * char_px)
 
 
+def div_label_from_name(name: str) -> str:
+    """Recover the divider label (e.g. "div 2") from a div module name.
+
+    div_module_path() builds names like "div_2_<source>", so the leading
+    "div_<factor>" carries the division coefficient parsed from "-div N".
+    """
+    match = re.match(r"div_([0-9]+(?:\.[0-9]+)?)", name)
+    return f"div {match.group(1)}" if match else "div"
+
+
 def display_node_label(node: HierNode) -> str:
     if node.display_label:
         if node.is_pll:
             return node.name
         return node.display_label
     if node.is_div:
-        return "div"
+        return div_label_from_name(node.name)
     if node.is_occ:
         return "occ"
     if node.is_signal:
@@ -607,6 +715,13 @@ def find_hier_node(root: HierNode, path: tuple[str, ...]) -> HierNode | None:
         if node is None:
             return None
     return node
+
+
+# Fan-out branch point: a clock driving several loads forks at a single trunk
+# placed just to the right of the source output (in the empty channel before the
+# destination column), so every load branches horizontally off one near-source
+# bus instead of each net choosing its own midpoint.
+FANOUT_BUS_OFFSET = 54.0
 
 
 def leaf_clock_nodes(root: HierNode) -> list[HierNode]:
@@ -643,6 +758,12 @@ def measure_leaf_node(node: HierNode) -> None:
     pin_width = max((estimate_text_width(pin) + 82 for pin in all_pins), default=0)
     node.width = max(190, pin_width + pad * 2)
     node.height = title_h + pad + node_pin_rows(node) * pin_h + pad
+    if node.is_mux:
+        # A mux is drawn as a compact trapezoid: just the label with roughly one
+        # character of padding on each side (pin names are not shown inside).
+        char_px = 7
+        label = display_node_label(node)
+        node.width = max(52, len(label) * char_px + char_px * 2)
 
 
 def module_dependency_ranks(rows: Iterable[ClockRow]) -> dict[tuple[str, ...], int]:
@@ -687,6 +808,27 @@ def module_dependency_ranks(rows: Iterable[ClockRow]) -> dict[tuple[str, ...], i
     return ranks
 
 
+def input_pin_layout(node: HierNode, title_h: float = 30) -> list[tuple[str, float]]:
+    """Return ``(pin, y)`` for a module's input pins on its left edge.
+
+    A single input keeps its historical position near the top. When a module is
+    fed by several nets the connection points are spread evenly across the left
+    boundary so the incoming nets land on distinct, balanced points instead of
+    collapsing onto one.
+    """
+    pins = sorted(node.input_pins, key=input_pin_order)
+    if node.input_pin_ys:
+        return [(pin, node.input_pin_ys[pin]) for pin in pins if pin in node.input_pin_ys]
+    if len(pins) <= 1:
+        return [(pin, node.y + title_h + 18 + 11) for pin in pins]
+    body_top = node.y + title_h
+    body_height = node.height - title_h
+    return [
+        (pin, body_top + body_height * (index + 1) / (len(pins) + 1))
+        for index, pin in enumerate(pins)
+    ]
+
+
 def layout_by_dependency(root: HierNode, rows: Iterable[ClockRow]) -> dict[str, tuple[float, float]]:
     rows = list(rows)
     margin = 42
@@ -711,12 +853,75 @@ def layout_by_dependency(root: HierNode, rows: Iterable[ClockRow]) -> dict[str, 
         max_width = max(node.width for node in by_rank[rank])
         cursor_x += max_width + rank_gap
 
-    for rank, rank_nodes in by_rank.items():
+    # Module-level predecessors: which upstream module feeds each module. Used to
+    # place a module at the vertical barycenter of its drivers instead of always
+    # stacking from the top, so a downstream merge module (e.g. a ClkSwitch that
+    # consumes a divider output) sits next to the modules feeding it rather than
+    # floating to the top of its rank and stretching the parent container.
+    by_clock = {row.clk_name: row for row in rows}
+    module_predecessors: dict[tuple[str, ...], list[tuple[str, ...]]] = defaultdict(list)
+    module_successors: dict[tuple[str, ...], set[tuple[str, ...]]] = defaultdict(set)
+    for row in rows:
+        dest_module, _ = split_point_path(row.clock_source)
+        master_row = by_clock.get(row.master_clock)
+        if master_row is not None:
+            source_module, _ = split_point_path(master_row.clock_source)
+        elif row.master_source:
+            source_module, _ = split_point_path(row.master_source)
+        else:
+            continue
+        if source_module != dest_module:
+            module_predecessors[dest_module].append(source_module)
+            module_successors[source_module].add(dest_module)
+
+    # Process ranks left to right so a module's predecessors are already placed.
+    for rank in sorted(by_rank):
+        rank_nodes = by_rank[rank]
+        desired: dict[tuple[str, ...], float] = {}
+        for node in rank_nodes:
+            centers = [
+                pred.y + pred.height / 2
+                for path in module_predecessors.get(node.path, [])
+                for pred in (find_hier_node(root, path),)
+                if pred is not None and ranks.get(path, 0) < rank
+            ]
+            desired[node.path] = sum(centers) / len(centers) if centers else margin
+
+        # Cluster rank-mates that fan out to a common destination so they stay
+        # vertically adjacent. Otherwise two dividers feeding the same switch can
+        # be stacked far apart, forcing one of their nets to cross unrelated
+        # containers. Union-find groups any nodes sharing a downstream module.
+        cluster_root = {node.path: node.path for node in rank_nodes}
+
+        def find(path: tuple[str, ...]) -> tuple[str, ...]:
+            while cluster_root[path] != path:
+                cluster_root[path] = cluster_root[cluster_root[path]]
+                path = cluster_root[path]
+            return path
+
+        in_rank = set(cluster_root)
+        feeders_by_sink: dict[tuple[str, ...], list[tuple[str, ...]]] = defaultdict(list)
+        for node in rank_nodes:
+            for sink in module_successors.get(node.path, ()):
+                feeders_by_sink[sink].append(node.path)
+        for feeders in feeders_by_sink.values():
+            for other in feeders[1:]:
+                cluster_root[find(other)] = find(feeders[0])
+
+        clusters: dict[tuple[str, ...], list[HierNode]] = defaultdict(list)
+        for node in rank_nodes:
+            clusters[find(node.path)].append(node)
+
+        def cluster_key(members: list[HierNode]) -> tuple[float, str]:
+            avg = sum(desired[member.path] for member in members) / len(members)
+            return (avg, min("/".join(member.path) for member in members))
+
         cursor_y = margin
-        for node in sorted(rank_nodes, key=lambda item: "/".join(item.path)):
-            node.x = x_by_rank[rank]
-            node.y = cursor_y
-            cursor_y += node.height + row_gap
+        for members in sorted(clusters.values(), key=cluster_key):
+            for node in sorted(members, key=lambda item: (desired[item.path], "/".join(item.path))):
+                node.x = x_by_rank[rank]
+                node.y = max(desired[node.path] - node.height / 2, cursor_y)
+                cursor_y = node.y + node.height + row_gap
 
     chain_lanes: dict[tuple[tuple[str, ...], str], int] = defaultdict(int)
     positioned_signal_paths: set[tuple[str, ...]] = set()
@@ -781,17 +986,54 @@ def layout_by_dependency(root: HierNode, rows: Iterable[ClockRow]) -> dict[str, 
             pin_positions["/".join(node.path + ("IN",))] = (node.x, node.y + node.height / 2)
             pin_positions["/".join(node.path + ("OUT",))] = (node.x + node.width, node.y + node.height / 2)
             continue
-        cursor_y = node.y + title_h + 18
-        for pin in sorted(node.input_pins):
-            pin_positions["/".join(node.path + (pin,))] = (node.x, cursor_y + 11)
-            cursor_y += 22
+        for pin, py in input_pin_layout(node, title_h):
+            pin_positions["/".join(node.path + (pin,))] = (node.x, py)
         cursor_y = node.y + title_h + 18
         for pin in sorted(node.output_pins):
             pin_positions["/".join(node.path + (pin,))] = (node.x + node.width, cursor_y + 11)
             if node.path == ("__external__",):
                 pin_positions[pin] = (node.x + node.width, cursor_y + 11)
             cursor_y += 22
+
+    order_input_points_by_source(root, rows, pin_positions)
     return pin_positions
+
+
+def order_input_points_by_source(
+    root: HierNode,
+    rows: list[ClockRow],
+    pin_positions: dict[str, tuple[float, float]],
+) -> None:
+    """Pair multi-input connection points with their sources by height.
+
+    The connection points themselves are at fixed slots on the module edge, but
+    which net lands on which slot is otherwise arbitrary. Assign the net coming
+    from the highest source to the highest slot (and so on) so the incoming nets
+    do not cross or overlap at the module entrance.
+    """
+    by_name = {row.clk_name: row for row in rows}
+    assignments = assign_input_pins(rows, by_name)
+    for dest, mapping in assignments.items():
+        if len(mapping) <= 1:
+            continue
+        node = find_hier_node(root, dest)
+        if node is None:
+            continue
+        pin_keys = ["/".join(dest + (pin,)) for pin in mapping.values()]
+        if not all(key in pin_positions for key in pin_keys):
+            continue
+        slot_ys = sorted(pin_positions[key][1] for key in pin_keys)
+        source_of_pin = {pin: start for start, pin in mapping.items()}
+
+        def source_y(pin: str) -> float:
+            start = source_of_pin[pin]
+            return pin_positions.get(start, (0.0, node.y))[1]
+
+        ordered_pins = sorted(mapping.values(), key=source_y)
+        node.input_pin_ys = {}
+        for slot_y, pin in zip(slot_ys, ordered_pins):
+            pin_positions["/".join(dest + (pin,))] = (node.x, slot_y)
+            node.input_pin_ys[pin] = slot_y
 
 
 def boxes_overlap(left: HierNode, right: HierNode) -> bool:
@@ -839,8 +1081,13 @@ def resolve_sibling_overlaps(node: HierNode, gap: float, title_h: float, pad: fl
     for child in node.children.values():
         resolve_sibling_overlaps(child, gap, title_h, pad)
 
+    # Sweep top to bottom (by y) so overlaps are pushed downward while the
+    # vertical order produced by the rank layout is preserved. Sorting by x
+    # first would let a wide container placed earlier shove a narrower sibling
+    # that merely shares its x-span far below, splitting groups that the rank
+    # layout intentionally placed next to each other.
     placed: list[HierNode] = []
-    for child in sorted(node.children.values(), key=lambda item: (item.x, item.y, "/".join(item.path))):
+    for child in sorted(node.children.values(), key=lambda item: (item.y, item.x, "/".join(item.path))):
         while True:
             blockers = [placed_child for placed_child in placed if boxes_overlap(child, placed_child)]
             if not blockers:
@@ -918,6 +1165,8 @@ def place_hierarchy(node: HierNode, x: float, y: float) -> dict[str, tuple[float
 
 
 def node_colors(node: HierNode) -> tuple[str, str]:
+    if node.is_mux:
+        return MUX_FILL, MUX_STROKE
     if node.is_div:
         return "#fefce8", "#a16207"
     if node.is_occ:
@@ -938,9 +1187,21 @@ def draw_hierarchy(svg: list[str], node: HierNode) -> None:
         label = display_node_label(node)
         fill, stroke = node_colors(node)
         dash = ' stroke-dasharray="6 4"' if node.is_signal else ""
-        svg.append(
-            f'<rect class="block" x="{node.x:.1f}" y="{node.y:.1f}" width="{node.width:.1f}" height="{node.height:.1f}" rx="6" fill="{fill}" stroke="{stroke}"{dash}/>'
-        )
+        if node.is_mux:
+            # Isosceles trapezoid: wide input edge on the left, narrow output
+            # edge on the right.
+            inset = min(node.height * 0.28, 26)
+            points = (
+                f"{node.x:.1f},{node.y:.1f} "
+                f"{node.x + node.width:.1f},{node.y + inset:.1f} "
+                f"{node.x + node.width:.1f},{node.y + node.height - inset:.1f} "
+                f"{node.x:.1f},{node.y + node.height:.1f}"
+            )
+            svg.append(f'<polygon class="block" points="{points}" fill="{fill}" stroke="{stroke}"/>')
+        else:
+            svg.append(
+                f'<rect class="block" x="{node.x:.1f}" y="{node.y:.1f}" width="{node.width:.1f}" height="{node.height:.1f}" rx="6" fill="{fill}" stroke="{stroke}"{dash}/>'
+            )
         if node.is_occ or node.is_div or node.is_signal:
             svg.append(f'<text class="block-name" x="{node.x + node.width / 2:.1f}" y="{node.y + 20:.1f}" text-anchor="middle">occ</text>')
             if node.is_div:
@@ -950,25 +1211,27 @@ def draw_hierarchy(svg: list[str], node: HierNode) -> None:
             svg.append(f'<circle class="pin-dot" cx="{node.x:.1f}" cy="{node.y + node.height / 2:.1f}" r="3"/>')
             svg.append(f'<circle class="pin-dot" cx="{node.x + node.width:.1f}" cy="{node.y + node.height / 2:.1f}" r="3"/>')
             return
-        svg.append(f'<text class="block-name" x="{node.x + 12:.1f}" y="{node.y + 21:.1f}">{html.escape(label)}</text>')
+        if node.is_mux:
+            svg.append(f'<text class="block-name" x="{node.x + node.width / 2:.1f}" y="{node.y + 21:.1f}" text-anchor="middle">{html.escape(label)}</text>')
+        else:
+            svg.append(f'<text class="block-name" x="{node.x + 12:.1f}" y="{node.y + 21:.1f}">{html.escape(label)}</text>')
 
         title_h = 30
         pad = 18
         pin_h = 22
-        cursor_y = node.y + title_h + pad
-        for pin in sorted(node.input_pins):
-            py = cursor_y + pin_h / 2
+        for pin, py in input_pin_layout(node, title_h):
             pin_class = "pll-pin-dot" if "pll" in pin.lower() or node.is_pll else "pin-dot"
             svg.append(f'<circle class="{pin_class}" cx="{node.x:.1f}" cy="{py:.1f}" r="4"/>')
-            svg.append(f'<text class="pin-name" x="{node.x + 10:.1f}" y="{py + 4:.1f}">{html.escape(pin)}</text>')
-            cursor_y += pin_h
+            if not node.is_mux:
+                svg.append(f'<text class="pin-name" x="{node.x + 10:.1f}" y="{py + 4:.1f}">{html.escape(pin)}</text>')
 
         cursor_y = node.y + title_h + pad
         for pin in sorted(node.output_pins):
             py = cursor_y + pin_h / 2
             pin_class = "pll-pin-dot" if "pll" in pin.lower() or node.is_pll else "pin-dot"
             svg.append(f'<circle class="{pin_class}" cx="{node.x + node.width:.1f}" cy="{py:.1f}" r="4"/>')
-            svg.append(f'<text class="pin-name" x="{node.x + node.width - 10:.1f}" y="{py + 4:.1f}" text-anchor="end">{html.escape(pin)}</text>')
+            if not node.is_mux:
+                svg.append(f'<text class="pin-name" x="{node.x + node.width - 10:.1f}" y="{py + 4:.1f}" text-anchor="end">{html.escape(pin)}</text>')
             cursor_y += pin_h
 
     for child in sorted(node.children.values(), key=lambda item: item.name):
@@ -1003,6 +1266,7 @@ def build_physical_edges(rows: Iterable[ClockRow], by_name: dict[str, ClockRow])
     internal_edge_keys: set[tuple[str, str, str]] = set()
     net_edge_keys: set[tuple[str, str]] = set()
     downstream_names = {row.master_clock for row in rows if row.master_clock}
+    input_assignments = assign_input_pins(rows, by_name)
 
     def append_internal_edge(edge: PhysicalEdge) -> None:
         key = (edge.start, edge.end, edge.kind)
@@ -1014,13 +1278,13 @@ def build_physical_edges(rows: Iterable[ClockRow], by_name: dict[str, ClockRow])
     for row in rows:
         if not row.master_source:
             continue
-        input_point = inferred_input_point(row.clock_source)
+        input_point = row_input_point(row, by_name, input_assignments)
         master_row = by_name.get(row.master_clock)
         incoming_label = row.master_clock
         if master_row:
             incoming_label = edge_label(master_row)
 
-        start_key = effective_output_key(master_row) if master_row else point_key(row.master_source)
+        start_key = net_start_key(row, by_name)
         net_key = (start_key, input_point)
         if net_key not in net_edge_keys:
             net_edge_keys.add(net_key)
@@ -1080,32 +1344,44 @@ def hierarchy_sort_key(node: HierNode) -> tuple[int, str]:
     return (0 if node.name == "__external__" else 1, node.name)
 
 
-def net_path(start: tuple[float, float], end: tuple[float, float], style: str) -> str:
+def net_trunk_x(start: tuple[float, float], end: tuple[float, float]) -> float:
+    sx, _ = start
+    ex, _ = end
+    if sx >= ex:
+        mid_x = sx + 54
+    else:
+        mid_x = (sx + ex) / 2
+    if abs(ex - sx) < 40:
+        mid_x = max(sx, ex) + 54
+    return mid_x
+
+
+def net_path(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    style: str,
+    trunk_x: float | None = None,
+) -> str:
     sx, sy = start
     ex, ey = end
     if style == "straight":
         return f"M {sx:.1f} {sy:.1f} L {ex:.1f} {ey:.1f}"
 
-    if sx >= ex:
-        mid_x = sx + 54
-    else:
-        mid_x = (sx + ex) / 2
-    if abs(ex - sx) < 40:
-        mid_x = max(sx, ex) + 54
+    mid_x = trunk_x if trunk_x is not None else net_trunk_x(start, end)
     return f"M {sx:.1f} {sy:.1f} L {mid_x:.1f} {sy:.1f} L {mid_x:.1f} {ey:.1f} L {ex:.1f} {ey:.1f}"
 
 
-def edge_text_position(start: tuple[float, float], end: tuple[float, float], style: str) -> tuple[float, float]:
+def edge_text_position(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    style: str,
+    trunk_x: float | None = None,
+) -> tuple[float, float]:
     sx, sy = start
     ex, ey = end
     if style == "straight":
         return ((sx + ex) / 2, ((sy + ey) / 2) - 7)
-    if sx >= ex:
-        mid_x = sx + 54
-    else:
-        mid_x = (sx + ex) / 2
-    if abs(ex - sx) < 40:
-        mid_x = max(sx, ex) + 54
+    mid_x = trunk_x if trunk_x is not None else net_trunk_x(start, end)
     return (mid_x, ((sy + ey) / 2) - 7)
 
 
@@ -1160,6 +1436,7 @@ def downstream_source_keys(rows: Iterable[ClockRow]) -> set[str]:
 
 def write_svg(path: Path, by_name: dict[str, ClockRow], edges: list[tuple[str, str]], edge_style: str) -> None:
     root = HierNode("__root__", ())
+    input_assignments = assign_input_pins(by_name.values(), by_name)
     for row in by_name.values():
         is_pll = row.attribute.lower() == "pll"
         add_hier_point(root, row.clock_source, is_pll=is_pll, side="output")
@@ -1174,8 +1451,9 @@ def write_svg(path: Path, by_name: dict[str, ClockRow], edges: list[tuple[str, s
         if row.master_source:
             if row.master_clock not in by_name:
                 add_hier_point(root, row.master_source, side="output")
-            add_hier_point(root, inferred_input_point(row.clock_source), is_pll=is_pll, side="input")
+            add_hier_point(root, row_input_point(row, by_name, input_assignments), is_pll=is_pll, side="input")
 
+    mark_mux_nodes(root, by_name.values())
     physical_edges = build_physical_edges(by_name.values(), by_name)
     consumed_outputs = downstream_source_keys(by_name.values())
     net_colors = color_map_for_rows(by_name.values())
@@ -1191,6 +1469,8 @@ def write_svg(path: Path, by_name: dict[str, ClockRow], edges: list[tuple[str, s
         for node in visible_nodes:
             node.x += dx
             node.y += dy
+            if node.input_pin_ys:
+                node.input_pin_ys = {pin: y + dy for pin, y in node.input_pin_ys.items()}
         pin_positions = {
             key: (value[0] + dx, value[1] + dy) for key, value in pin_positions.items()
         }
@@ -1211,6 +1491,20 @@ def write_svg(path: Path, by_name: dict[str, ClockRow], edges: list[tuple[str, s
     for child in sorted(root.children.values(), key=hierarchy_sort_key):
         draw_hierarchy(svg, child)
 
+    # A clock feeding several loads forks at one near-source bus so the branches
+    # fan out from a single trunk instead of each net picking its own midpoint.
+    edge_trunks: dict[int, float] = {}
+    nets_by_start: dict[str, list[PhysicalEdge]] = defaultdict(list)
+    for edge in physical_edges:
+        if edge.kind == "net" and pin_positions.get(edge.start) and pin_positions.get(edge.end):
+            nets_by_start[edge.start].append(edge)
+    for group in nets_by_start.values():
+        if len(group) <= 1:
+            continue
+        trunk = pin_positions[group[0].start][0] + FANOUT_BUS_OFFSET
+        for edge in group:
+            edge_trunks[id(edge)] = trunk
+
     rendered_net_labels: set[str] = set()
     for edge in physical_edges:
         start = pin_positions.get(edge.start)
@@ -1218,11 +1512,12 @@ def write_svg(path: Path, by_name: dict[str, ClockRow], edges: list[tuple[str, s
         if not start or not end:
             continue
         color = net_colors.get(edge.color_key, "#2563eb")
+        trunk = edge_trunks.get(id(edge))
         svg.append(
-            f'<path class="net" d="{net_path(start, end, edge_style)}" stroke="{color}" marker-end="url(#arrow)"/>'
+            f'<path class="net" d="{net_path(start, end, edge_style, trunk)}" stroke="{color}" marker-end="url(#arrow)"/>'
         )
         if edge.label and edge.label_key not in rendered_net_labels:
-            label_x, label_y = edge_text_position(start, end, edge_style)
+            label_x, label_y = edge_text_position(start, end, edge_style, trunk)
             append_label(svg, "net-label", label_x, label_y, edge.label, color)
             rendered_net_labels.add(edge.label_key)
 
@@ -1281,6 +1576,8 @@ def main() -> None:
     if not rows:
         raise SystemExit("No clock rows found.")
 
+    # Comment rows (non-empty define_clk_field) are excluded from the diagram.
+    rows = [row for row in rows if not row.is_comment]
     by_name, edges = build_graph(rows)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_svg(args.output_dir / "clock_tree.svg", by_name, edges, args.edge_style)

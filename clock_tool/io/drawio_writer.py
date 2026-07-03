@@ -25,7 +25,9 @@ from clock_tool.core.graph_builder import (
     add_hier_parts,
     add_hier_point,
     all_hier_nodes,
+    assign_input_pins,
     build_graph,
+    row_input_point,
     build_physical_edges,
     clock_color_key,
     color_map_for_rows,
@@ -36,10 +38,12 @@ from clock_tool.core.graph_builder import (
     edge_text_position,
     effective_output_key,
     estimate_text_width,
+    FANOUT_BUS_OFFSET,
     hierarchy_sort_key,
     inferred_input_point,
     label_lines,
     layout_by_dependency,
+    mark_mux_nodes,
     net_path,
     node_colors,
     occ_module_path,
@@ -65,7 +69,9 @@ def auto_top_module(rows: list[ClockRow]) -> str:
 
 def build_hierarchy(rows: list[ClockRow]) -> tuple[HierNode, dict[str, tuple[float, float]]]:
     root = HierNode("__root__", ())
-    by_clock = {row.clk_name for row in rows}
+    by_name = {row.clk_name: row for row in rows}
+    by_clock = set(by_name)
+    input_assignments = assign_input_pins(rows, by_name)
     for row in rows:
         is_pll = row.attribute.lower() == "pll"
         add_hier_point(
@@ -86,7 +92,8 @@ def build_hierarchy(rows: list[ClockRow]) -> tuple[HierNode, dict[str, tuple[flo
         if row.master_source:
             if row.master_clock not in by_clock:
                 add_hier_point(root, row.master_source, side="output")
-            add_hier_point(root, inferred_input_point(row.clock_source), is_pll=is_pll, side="input")
+            add_hier_point(root, row_input_point(row, by_name, input_assignments), is_pll=is_pll, side="input")
+    mark_mux_nodes(root, rows)
     pin_positions = layout_by_dependency(root, rows)
     normalize_positions(root, pin_positions)
     return root, pin_positions
@@ -128,7 +135,9 @@ def module_fill_from_settings(node: HierNode, settings: dict | None, default_fil
     overrides = settings.get("module_color_overrides", {})
     if node_id in overrides:
         return str(overrides[node_id])
-    if node.is_div:
+    if node.is_mux:
+        kind = "mux"
+    elif node.is_div:
         kind = "divider"
     elif node.is_occ:
         kind = "occ"
@@ -184,6 +193,23 @@ def add_vertex(root: ET.Element, node: HierNode, settings: dict | None = None) -
         ]
     if node.is_signal:
         style_parts.append("dashed=1")
+    if node.is_mux:
+        # Isosceles trapezoid, wide input edge on the left, narrow output on the
+        # right (direction=south rotates the default wide-bottom trapezoid).
+        style_parts = [
+            "shape=trapezoid",
+            "direction=south",
+            "size=0.25",
+            "rounded=0",
+            "whiteSpace=wrap",
+            "html=1",
+            f"fillColor={fill}",
+            f"strokeColor={stroke}",
+            "fontStyle=1",
+            "align=center",
+            "verticalAlign=middle",
+            "spacing=4",
+        ]
     cell = add_cell(
         root,
         node_id,
@@ -317,11 +343,13 @@ def write_drawio(
     design = build_design(rows, top_module)
     if settings:
         design.settings.update(settings)
-    root_node, pin_positions = build_hierarchy(rows)
-    by_name, _ = build_graph(rows)
-    physical_edges = build_physical_edges(rows, by_name)
-    consumed_outputs = downstream_source_keys(rows)
-    net_colors = color_map_for_rows(rows)
+    # Comment rows stay in the project metadata (design.clocks) but are not drawn.
+    active = [row for row in rows if not row.is_comment]
+    root_node, pin_positions = build_hierarchy(active)
+    by_name, _ = build_graph(active)
+    physical_edges = build_physical_edges(active, by_name)
+    consumed_outputs = downstream_source_keys(active)
+    net_colors = color_map_for_rows(active)
 
     visible_nodes = [node for node in all_hier_nodes(root_node) if node.name != "__root__"]
     width = max((node.x + node.width for node in visible_nodes), default=1000) + 260
@@ -418,7 +446,7 @@ def write_drawio(
             )
         )
 
-    for row in rows:
+    for row in active:
         output_key = effective_output_key(row)
         if output_key in consumed_outputs or output_key not in pin_positions:
             continue
@@ -458,14 +486,17 @@ def write_drawio(
     for key, point in pin_positions.items():
         add_pin(mxroot, key, point)
 
-    source_trunks: dict[str, float] = {}
+    # Branch fan-out trunks: a clock feeding several loads forks at one bus just
+    # right of the source output, so every branch fans off a single near-source
+    # trunk instead of hugging each individual target pin.
+    edge_trunks: dict[str, float] = {}
     for source_id in {edge[2] for edge in pending_edges}:
         matching = [edge for edge in pending_edges if edge[2] == source_id]
         if len(matching) <= 1:
             continue
-        source_x = matching[0][6][0]
-        min_target_x = min(edge[7][0] for edge in matching)
-        source_trunks[source_id] = max(source_x + 48, min_target_x - 42)
+        trunk = matching[0][6][0] + FANOUT_BUS_OFFSET
+        for edge in matching:
+            edge_trunks[edge[8]] = trunk
 
     edge_index = 0
     layout_edges = (layout or {}).get("edges", {}) if isinstance(layout, dict) else {}
@@ -474,7 +505,7 @@ def write_drawio(
         [edge for edge in pending_edges if not edge[0]], key=lambda item: item[3]
     ):
         edited_points = layout_edges.get(clock_id, {}).get("points", [])
-        route = edited_points[1:-1] if len(edited_points) >= 2 else route_points(start, end, source_trunks.get(source_id))[1:-1]
+        route = edited_points[1:-1] if len(edited_points) >= 2 else route_points(start, end, edge_trunks.get(clock_id))[1:-1]
         add_edge(
             mxroot,
             f"edge_{edge_index}",
@@ -494,7 +525,7 @@ def write_drawio(
         [edge for edge in pending_edges if edge[0]], key=lambda item: item[3]
     ):
         edited_points = layout_edges.get(clock_id, {}).get("points", [])
-        route = edited_points[1:-1] if len(edited_points) >= 2 else route_points(start, end, source_trunks.get(source_id))[1:-1]
+        route = edited_points[1:-1] if len(edited_points) >= 2 else route_points(start, end, edge_trunks.get(clock_id))[1:-1]
         add_edge(
             mxroot,
             f"edge_{edge_index}",

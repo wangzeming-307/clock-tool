@@ -5,11 +5,11 @@ from __future__ import annotations
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from clock_tool.core.design import ClockDesign, build_design, clock_row_from_dict, clock_row_to_dict
 from clock_tool.core.frequency import compute_clock_frequencies, format_frequency_line
-from clock_tool.core.graph_builder import REQUIRED_HEADERS, build_graph
+from clock_tool.core.graph_builder import REQUIRED_HEADERS, build_graph, div_label_from_name
 from clock_tool.io.drawio_reader import read_drawio_project
 from clock_tool.io.pdf_writer import write_pdf
 from clock_tool.io.project_json import read_project, write_project
@@ -40,6 +40,9 @@ class ClockToolWindow(tk.Tk):
         self.edge_drag_origin: list[list[float]] = []
         self.drag_start: tuple[float, float] | None = None
         self.drag_origin: dict[str, dict[str, float]] = {}
+        self.resize_node: str | None = None
+        self.resize_dir: str | None = None
+        self.resize_origin: dict[str, float] | None = None
         self.pan_x = 40.0
         self.pan_y = 40.0
         self.zoom = 1.0
@@ -47,7 +50,9 @@ class ClockToolWindow(tk.Tk):
         self.pan_origin: tuple[float, float] | None = None
         self.selection_start: tuple[float, float] | None = None
         self.selection_rect: int | None = None
-        self.cell_editor: ttk.Combobox | None = None
+        self.cell_editor: ttk.Entry | ttk.Combobox | None = None
+        self.editor_cell: tuple[int, str] = (-1, "")
+        self.editor_original: str = ""
 
         self._build_ui()
         self._set_status("Ready")
@@ -93,6 +98,11 @@ class ClockToolWindow(tk.Tk):
         ]:
             ttk.Button(toolbar, text=text, command=command).pack(side=tk.LEFT, padx=(0, 6))
 
+        self.details_button = ttk.Button(toolbar, text="Details ▸", command=self.toggle_side_panel)
+        self.details_button.pack(side=tk.RIGHT)
+        self.table_button = ttk.Button(toolbar, text="Table ▾", command=self.toggle_table_panel)
+        self.table_button.pack(side=tk.RIGHT, padx=(0, 6))
+
         body = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
         body.pack(fill=tk.BOTH, expand=True)
 
@@ -129,6 +139,8 @@ class ClockToolWindow(tk.Tk):
         self.canvas.bind("<Configure>", self.on_canvas_configure)
         self.canvas.bind("<Motion>", self.on_canvas_motion)
         self.canvas.bind("<Leave>", self.hide_tooltip)
+        self.canvas.tag_bind("resize_handle", "<Enter>", lambda _event: self.canvas.config(cursor="sizing"))
+        self.canvas.tag_bind("resize_handle", "<Leave>", lambda _event: self.canvas.config(cursor=""))
 
         side_frame = ttk.Frame(body, padding=6)
         ttk.Label(side_frame, text="Properties").pack(anchor=tk.W)
@@ -140,7 +152,15 @@ class ClockToolWindow(tk.Tk):
 
         body.add(table_frame, weight=2)
         body.add(diagram_frame, weight=4)
-        body.add(side_frame, weight=1)
+
+        # The table is a collapsible left panel (shown by default), and the
+        # Properties/Issues panel is a collapsible right panel (hidden by
+        # default); both are toggled from the toolbar to free up the diagram.
+        self.body = body
+        self.table_frame = table_frame
+        self.table_visible = True
+        self.side_frame = side_frame
+        self.side_visible = False
 
         self.status = ttk.Label(self, anchor=tk.W, padding=(6, 4))
         self.status.pack(side=tk.BOTTOM, fill=tk.X)
@@ -205,10 +225,36 @@ class ClockToolWindow(tk.Tk):
         self._set_status(f"Saved {path}")
 
     def export_table(self) -> None:
+        fmt = self._ask_table_format()
+        if fmt is None:
+            return
         file_name = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv"), ("Excel", "*.xlsx")])
         if file_name:
-            write_table(Path(file_name), self.design)
-            self._set_status(f"Exported {file_name}")
+            write_table(Path(file_name), self.design, sta=(fmt == "sta"))
+            label = "STA table" if fmt == "sta" else "table"
+            self._set_status(f"Exported {label} {file_name}")
+
+    def _ask_table_format(self) -> str | None:
+        window = tk.Toplevel(self)
+        window.title("Export Table")
+        window.transient(self)
+        window.resizable(False, False)
+        choice: dict[str, str | None] = {"value": None}
+        ttk.Label(window, text="Choose the table format to export:", padding=(14, 12, 14, 6)).pack(anchor=tk.W)
+        buttons = ttk.Frame(window, padding=(14, 6, 14, 14))
+        buttons.pack(fill=tk.X)
+
+        def pick(value: str) -> None:
+            choice["value"] = value
+            window.destroy()
+
+        ttk.Button(buttons, text="Original Table", command=lambda: pick("original")).pack(side=tk.LEFT)
+        ttk.Button(buttons, text="STA Format", command=lambda: pick("sta")).pack(side=tk.LEFT, padx=(8, 0))
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.update_idletasks()
+        window.grab_set()
+        window.wait_window()
+        return choice["value"]
 
     def export_pdf(self) -> None:
         file_name = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")])
@@ -233,7 +279,7 @@ class ClockToolWindow(tk.Tk):
         frame.pack(fill=tk.BOTH, expand=True)
 
         ttk.Label(frame, text="Module type colors").grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, 6))
-        kinds = ["top", "container", "leaf", "pll", "divider", "occ", "signal_node", "external_source", "selected"]
+        kinds = ["top", "container", "leaf", "pll", "mux", "divider", "occ", "signal_node", "external_source", "selected"]
         for row_index, kind in enumerate(kinds, start=1):
             ttk.Label(frame, text=kind).grid(row=row_index, column=0, sticky=tk.W, padx=(0, 8), pady=2)
             preview = tk.Label(frame, width=8, relief=tk.SOLID, bg=self.module_fill_for_kind(kind))
@@ -279,7 +325,37 @@ class ClockToolWindow(tk.Tk):
         window.destroy()
         self.refresh_canvas()
 
+    def toggle_table_panel(self) -> None:
+        self.set_table_panel(not self.table_visible)
+
+    def set_table_panel(self, visible: bool) -> None:
+        if visible == self.table_visible:
+            return
+        if visible:
+            self.body.insert(0, self.table_frame, weight=2)
+            self.table_button.configure(text="Table ▾")
+        else:
+            self.commit_cell_editor()
+            self.body.forget(self.table_frame)
+            self.table_button.configure(text="Table ▸")
+        self.table_visible = visible
+
+    def toggle_side_panel(self) -> None:
+        self.set_side_panel(not self.side_visible)
+
+    def set_side_panel(self, visible: bool) -> None:
+        if visible == self.side_visible:
+            return
+        if visible:
+            self.body.add(self.side_frame, weight=1)
+            self.details_button.configure(text="Details ▾")
+        else:
+            self.body.forget(self.side_frame)
+            self.details_button.configure(text="Details ▸")
+        self.side_visible = visible
+
     def validate_design(self) -> None:
+        self.set_side_panel(True)
         self.issues.delete("1.0", tk.END)
         try:
             by_name, edges = build_graph(self.design.clocks)
@@ -381,9 +457,17 @@ class ClockToolWindow(tk.Tk):
 
     def refresh_table(self) -> None:
         self.table.delete(*self.table.get_children())
+        self.table.tag_configure("comment", foreground="#94a3b8")
         for index, row in enumerate(self.design.clocks):
             data = clock_row_to_dict(row)
-            self.table.insert("", tk.END, iid=str(index), values=[data.get(header, "") for header in TABLE_HEADERS])
+            tags = ("comment",) if row.is_comment else ()
+            self.table.insert(
+                "",
+                tk.END,
+                iid=str(index),
+                values=[data.get(header, "") for header in TABLE_HEADERS],
+                tags=tags,
+            )
 
     def refresh_canvas(self) -> None:
         self.canvas.delete("all")
@@ -406,20 +490,35 @@ class ClockToolWindow(tk.Tk):
             h = float(box.get("height", 50)) * self.zoom
             module = module_by_id.get(node_id)
             is_container = node_id in container_ids
-            fill = self.module_fill(node_id, module.kind if module else "leaf")
+            kind = module.kind if module else "leaf"
+            fill = self.module_fill(node_id, kind)
             stroke = "#2563eb" if node_id in self.selected_nodes else "#475569"
-            dash = (max(2, int(round(6 * self.zoom))), max(1, int(round(4 * self.zoom)))) if module and module.kind == "signal_node" else None
-            rect = self.canvas.create_rectangle(
-                x,
-                y,
-                x + w,
-                y + h,
-                fill=fill,
-                outline=stroke,
-                width=2,
-                dash=dash,
-                tags=("node", node_id),
-            )
+            if kind == "mux":
+                # Isosceles trapezoid: wide input edge left, narrow output right.
+                inset = min(h * 0.28, 26 * self.zoom)
+                rect = self.canvas.create_polygon(
+                    x, y,
+                    x + w, y + inset,
+                    x + w, y + h - inset,
+                    x, y + h,
+                    fill=fill,
+                    outline=stroke,
+                    width=2,
+                    tags=("node", node_id),
+                )
+            else:
+                dash = (max(2, int(round(6 * self.zoom))), max(1, int(round(4 * self.zoom)))) if module and module.kind == "signal_node" else None
+                rect = self.canvas.create_rectangle(
+                    x,
+                    y,
+                    x + w,
+                    y + h,
+                    fill=fill,
+                    outline=stroke,
+                    width=2,
+                    dash=dash,
+                    tags=("node", node_id),
+                )
             label = self.module_label(module) if module else node_id.rsplit(".", 1)[-1]
             labels.append((x, y, w, h, label, node_id, is_container))
             self.canvas_items[rect] = node_id
@@ -512,6 +611,12 @@ class ClockToolWindow(tk.Tk):
             w = float(box.get("width", 120)) * self.zoom
             h = float(box.get("height", 50)) * self.zoom
             self.canvas.create_rectangle(x, y, x + w, y + h, outline="#2563eb", width=3, tags=("node", node_id))
+        # Resize handles are shown only for a single selected module.
+        if len(self.selected_nodes) == 1:
+            node_id = next(iter(self.selected_nodes))
+            box = nodes.get(node_id)
+            if box:
+                self.draw_resize_handles(node_id, box)
         for edge_id, points in edge_handles:
             for index in range(1, max(1, len(points) - 1)):
                 x, y = points[index]
@@ -527,6 +632,33 @@ class ClockToolWindow(tk.Tk):
                     width=2,
                     tags=("edge_handle", edge_id, f"edgepoint:{index}"),
                 )
+
+    def draw_resize_handles(self, node_id: str, box: dict) -> None:
+        x, y = self.world_to_screen(float(box.get("x", 0)), float(box.get("y", 0)))
+        w = float(box.get("width", 120)) * self.zoom
+        h = float(box.get("height", 50)) * self.zoom
+        size = max(3.0, 4.0 * self.zoom)
+        positions = {
+            "nw": (x, y),
+            "n": (x + w / 2, y),
+            "ne": (x + w, y),
+            "e": (x + w, y + h / 2),
+            "se": (x + w, y + h),
+            "s": (x + w / 2, y + h),
+            "sw": (x, y + h),
+            "w": (x, y + h / 2),
+        }
+        for direction, (hx, hy) in positions.items():
+            self.canvas.create_rectangle(
+                hx - size,
+                hy - size,
+                hx + size,
+                hy + size,
+                fill="#ffffff",
+                outline="#2563eb",
+                width=2,
+                tags=("resize_handle", node_id, f"resizedir:{direction}"),
+            )
 
     def refresh_properties(self) -> None:
         self.properties.delete("1.0", tk.END)
@@ -558,52 +690,78 @@ class ClockToolWindow(tk.Tk):
             self.properties.insert(tk.END, f"color: {color}\n")
 
     def edit_table_cell(self, event: tk.Event) -> None:
-        row_id = self.table.identify_row(event.y)
-        column_id = self.table.identify_column(event.x)
-        if not row_id or not column_id:
-            return
-        col_index = int(column_id.removeprefix("#")) - 1
-        field = TABLE_HEADERS[col_index]
-        old_value = self.table.set(row_id, field)
-        new_value = simpledialog.askstring("Edit clock field", field, initialvalue=old_value, parent=self)
-        if new_value is None:
-            return
-        self.update_clock_field(int(row_id), field, new_value)
+        # Kept for the double-click binding; single click already starts editing.
+        self.on_table_click(event)
 
     def on_table_click(self, event: tk.Event) -> None:
-        if self.cell_editor is not None:
-            self.cell_editor.destroy()
-            self.cell_editor = None
         row_id = self.table.identify_row(event.y)
         column_id = self.table.identify_column(event.x)
         if not row_id or not column_id:
+            self.commit_cell_editor()
             return
+        if self.table.identify("region", event.x, event.y) != "cell":
+            return
+        self.begin_cell_edit(row_id, column_id)
+
+    def commit_cell_editor(self, _event: tk.Event | None = None) -> None:
+        editor = self.cell_editor
+        if editor is None:
+            return
+        value = editor.get()
+        row_index, field = self.editor_cell
+        unchanged = value == self.editor_original
+        self.cell_editor = None
+        self.editor_cell = (-1, "")
+        editor.destroy()
+        # Skip the rebuild when the value did not change, so simply clicking
+        # from cell to cell stays cheap.
+        if not unchanged:
+            self.update_clock_field(row_index, field, value)
+
+    def cancel_cell_editor(self, _event: tk.Event | None = None) -> None:
+        if self.cell_editor is None:
+            return
+        self.cell_editor.destroy()
+        self.cell_editor = None
+        self.editor_cell = (-1, "")
+
+    def begin_cell_edit(self, row_id: str, column_id: str) -> None:
         col_index = int(column_id.removeprefix("#")) - 1
-        field = TABLE_HEADERS[col_index]
-        if field not in {"attribute", "occ"}:
+        if not (0 <= col_index < len(TABLE_HEADERS)):
             return
+        field = TABLE_HEADERS[col_index]
+        # Re-clicking the cell already being edited is a no-op.
+        if self.cell_editor is not None and self.editor_cell == (int(row_id), field):
+            return
+        self.commit_cell_editor()
         bbox = self.table.bbox(row_id, column_id)
         if not bbox:
             return
-        options = ["input", "PLL", "internal", "generated"] if field == "attribute" else ["Y", "N"]
         x, y, width, height = bbox
-        editor = ttk.Combobox(self.table, values=options)
-        editor.set(self.table.set(row_id, field))
+        current = self.table.set(row_id, field)
+        dropdown_options = {
+            "attribute": ["input", "PLL", "internal", "generated"],
+            "occ": ["Y", "N"],
+            "node_type": ["", "mux_start", "mux", "mux_internal", "mux_end"],
+        }
+        if field in dropdown_options:
+            editor: ttk.Entry | ttk.Combobox = ttk.Combobox(self.table, values=dropdown_options[field])
+            editor.set(current)
+        else:
+            editor = ttk.Entry(self.table)
+            editor.insert(0, current)
+            editor.select_range(0, tk.END)
         editor.place(x=x, y=y, width=width, height=height)
         editor.focus_set()
         self.cell_editor = editor
+        self.editor_cell = (int(row_id), field)
+        self.editor_original = current
 
-        def commit(_event: tk.Event | None = None) -> None:
-            if self.cell_editor is None:
-                return
-            value = editor.get()
-            editor.destroy()
-            self.cell_editor = None
-            self.update_clock_field(int(row_id), field, value)
-
-        editor.bind("<<ComboboxSelected>>", commit)
-        editor.bind("<Return>", commit)
-        editor.bind("<FocusOut>", commit)
+        if isinstance(editor, ttk.Combobox):
+            editor.bind("<<ComboboxSelected>>", self.commit_cell_editor)
+        editor.bind("<Return>", self.commit_cell_editor)
+        editor.bind("<FocusOut>", self.commit_cell_editor)
+        editor.bind("<Escape>", self.cancel_cell_editor)
 
     def update_clock_field(self, row_index: int, field: str, value: str) -> None:
         rows = self.row_dicts()
@@ -636,6 +794,20 @@ class ClockToolWindow(tk.Tk):
             self.start_selection(event)
             return
         tags = self.canvas.gettags(item[0])
+        resize_tag = next((tag for tag in tags if tag.startswith("resizedir:")), None)
+        if resize_tag and "resize_handle" in tags:
+            node_id = next((tag for tag in tags if tag.startswith("mod.")), None)
+            box = self.design.layout.get("nodes", {}).get(node_id, {})
+            self.resize_node = node_id
+            self.resize_dir = resize_tag.split(":", 1)[1]
+            self.resize_origin = {
+                "x": float(box.get("x", 0)),
+                "y": float(box.get("y", 0)),
+                "width": float(box.get("width", 120)),
+                "height": float(box.get("height", 50)),
+            }
+            self.drag_start = (event.x, event.y)
+            return
         edge_id = next((tag for tag in tags if tag.startswith("net.")), None)
         point_tag = next((tag for tag in tags if tag.startswith("edgepoint:")), None)
         if edge_id:
@@ -673,6 +845,9 @@ class ClockToolWindow(tk.Tk):
         if self.selection_start:
             self.update_selection_rect(event.x, event.y)
             return
+        if self.resize_node and self.resize_dir and self.drag_start and self.resize_origin:
+            self.update_node_size(event.x, event.y)
+            return
         if self.selected_edge and self.edge_drag_index is not None and self.edge_drag_origin:
             self.update_edge_point(event.x, event.y)
             return
@@ -695,8 +870,37 @@ class ClockToolWindow(tk.Tk):
         self.drag_origin = {}
         self.edge_drag_index = None
         self.edge_drag_origin = []
+        self.resize_node = None
+        self.resize_dir = None
+        self.resize_origin = None
         self.selection_start = None
         self.selection_rect = None
+
+    def update_node_size(self, screen_x: float, screen_y: float) -> None:
+        if not (self.resize_node and self.resize_dir and self.drag_start and self.resize_origin):
+            return
+        node = self.design.layout.setdefault("nodes", {}).setdefault(self.resize_node, {})
+        origin = self.resize_origin
+        direction = self.resize_dir
+        dx = (screen_x - self.drag_start[0]) / self.zoom
+        dy = (screen_y - self.drag_start[1]) / self.zoom
+        min_w, min_h = 30.0, 24.0
+        x, y = origin["x"], origin["y"]
+        w, h = origin["width"], origin["height"]
+        if "e" in direction:
+            w = max(min_w, origin["width"] + dx)
+        if "s" in direction:
+            h = max(min_h, origin["height"] + dy)
+        if "w" in direction:
+            w = max(min_w, origin["width"] - dx)
+            x = origin["x"] + origin["width"] - w
+        if "n" in direction:
+            h = max(min_h, origin["height"] - dy)
+            y = origin["y"] + origin["height"] - h
+        node["x"], node["y"], node["width"], node["height"] = x, y, w, h
+        node["locked"] = True
+        self.refresh_canvas()
+        self.refresh_properties()
 
     def update_edge_point(self, screen_x: float, screen_y: float) -> None:
         if self.selected_edge is None or self.edge_drag_index is None:
@@ -873,6 +1077,7 @@ class ClockToolWindow(tk.Tk):
             "container": "#eef2ff",
             "leaf": "#f8fafc",
             "pll": "#fef3c7",
+            "mux": "#ede9fe",
             "divider": "#fefce8",
             "occ": "#e2e8f0",
             "signal_node": "#f8fafc",
@@ -895,7 +1100,7 @@ class ClockToolWindow(tk.Tk):
                 return module.name
             return module.label
         if module.kind == "divider":
-            return "div"
+            return div_label_from_name(module.name)
         if module.kind == "occ":
             return "occ"
         if module.kind == "signal_node":

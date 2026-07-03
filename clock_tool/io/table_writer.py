@@ -11,32 +11,102 @@ from clock_tool.core.design import ClockDesign, clock_row_to_dict
 from clock_tool.core.graph_builder import REQUIRED_HEADERS
 
 
-TABLE_HEADERS = [*REQUIRED_HEADERS, "occ"]
+# The define_clk_field column leads the table. A non-empty value marks the row
+# as a comment that is shown/exported but excluded from diagram generation.
+# node_type carries the user-defined mux chain role (mux_start / mux /
+# mux_internal / mux_end); it is trailing and never influences the diagram.
+DEFINE_CLK_COLUMN = "define_clk_field"
+NODE_TYPE_COLUMN = "node_type"
+TABLE_HEADERS = [DEFINE_CLK_COLUMN, *REQUIRED_HEADERS, "occ", NODE_TYPE_COLUMN]
+
+# STA format: leading define_clk_field column, the trailing attribute + occ +
+# node_type columns dropped, and a trailing blank "USER_GROUP" column.
+# REQUIRED_HEADERS ends with "attribute", so slicing it off plus skipping occ /
+# node_type leaves clk_name..master_clock.
+USER_GROUP_COLUMN = "USER_GROUP"
+STA_HEADERS = [DEFINE_CLK_COLUMN, *REQUIRED_HEADERS[:-1], USER_GROUP_COLUMN]
+
+NODE_TYPES = ("mux_start", "mux", "mux_internal", "mux_end")
 
 
-def write_table(path: Path, design: ClockDesign) -> None:
+def export_headers(sta: bool) -> list[str]:
+    return STA_HEADERS if sta else TABLE_HEADERS
+
+
+def export_row_values(row, headers: list[str]) -> list[str]:
+    # clock_row_to_dict has no "define_clk_field"/"USER_GROUP" key, so they
+    # render blank. Columns absent from `headers` (e.g. node_type in STA) drop.
+    data = clock_row_to_dict(row)
+    return [data.get(header, "") for header in headers]
+
+
+def sta_row_dicts(clocks) -> list[dict[str, str]]:
+    """Flatten mux chains into STA rows.
+
+    Rows whose node_type is "mux" are dropped; every remaining row that has a
+    master re-points it past any skipped mux clocks, landing on the nearest
+    upstream non-mux clock (a mux_internal or, ultimately, the mux_start). PLL
+    rows keep no upstream master.
+    """
+    by_name = {row.clk_name: row for row in clocks}
+
+    def node_type(row) -> str:
+        return (row.node_type or "").strip().lower()
+
+    def resolve_master(row):
+        current = by_name.get(row.master_clock)
+        while current is not None and node_type(current) == "mux":
+            current = by_name.get(current.master_clock)
+        return current
+
+    dicts: list[dict[str, str]] = []
+    for row in clocks:
+        if node_type(row) == "mux":
+            continue
+        data = clock_row_to_dict(row)
+        if row.master_clock:
+            master = resolve_master(row)
+            if master is not None:
+                data["master_clock"] = master.clk_name
+                data["master_source"] = master.clock_source
+        if (row.attribute or "").lower() == "pll":
+            data["master_clock"] = ""
+            data["master_source"] = ""
+        dicts.append(data)
+    return dicts
+
+
+def write_table(path: Path, design: ClockDesign, sta: bool = False) -> None:
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv"}:
-        write_csv(path, design, delimiter="\t" if suffix == ".tsv" else ",")
+        write_csv(path, design, delimiter="\t" if suffix == ".tsv" else ",", sta=sta)
         return
     if suffix in {".xlsx", ".xlsm"}:
-        write_xlsx(path, design)
+        write_xlsx(path, design, sta=sta)
         return
     raise SystemExit(f"Unsupported table output format: {path.suffix}")
 
 
-def write_csv(path: Path, design: ClockDesign, delimiter: str = ",") -> None:
+def export_value_rows(design: ClockDesign, headers: list[str], sta: bool) -> list[list[str]]:
+    if sta:
+        return [[data.get(header, "") for header in headers] for data in sta_row_dicts(design.clocks)]
+    return [export_row_values(row, headers) for row in design.clocks]
+
+
+def write_csv(path: Path, design: ClockDesign, delimiter: str = ",", sta: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    headers = export_headers(sta)
     with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=TABLE_HEADERS, delimiter=delimiter)
-        writer.writeheader()
-        for row in design.clocks:
-            writer.writerow(clock_row_to_dict(row))
+        writer = csv.writer(handle, delimiter=delimiter)
+        writer.writerow(headers)
+        for values in export_value_rows(design, headers, sta):
+            writer.writerow(values)
 
 
-def write_xlsx(path: Path, design: ClockDesign) -> None:
+def write_xlsx(path: Path, design: ClockDesign, sta: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [TABLE_HEADERS, *[[clock_row_to_dict(row).get(header, "") for header in TABLE_HEADERS] for row in design.clocks]]
+    headers = export_headers(sta)
+    rows = [headers, *export_value_rows(design, headers, sta)]
     sheet_xml = build_sheet_xml(rows)
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("[Content_Types].xml", CONTENT_TYPES)
